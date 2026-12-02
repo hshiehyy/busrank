@@ -1,0 +1,419 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bus Rank</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  .mapbtn{padding:2px 8px;font-size:12px;margin-top:4px}
+  #mapModal{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:1000;display:flex;align-items:center;justify-content:center;padding:12px}
+  #mapBox{background:var(--card);border-radius:12px;width:100%;max-width:640px;padding:10px;display:flex;flex-direction:column;gap:8px}
+  #map{height:min(65vh,520px);border-radius:8px}
+  #mapInfo{font-size:13px;color:var(--muted)}
+  .pop b{display:block}
+  .pop button{margin-top:6px}
+  :root{--bg:#f6f7f9;--card:#fff;--text:#1a1d21;--muted:#6b7280;--line:#e5e7eb;--accent:#0b6bcb;--good:#12805c;--warn:#b45309;--bad:#b42318}
+  @media (prefers-color-scheme:dark){:root{--bg:#121417;--card:#1c2025;--text:#eceff3;--muted:#98a2b3;--line:#2d333b;--accent:#5aa9ff;--good:#3ecf9a;--warn:#f0b24b;--bad:#ff7b72}}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:16px/1.4 system-ui,sans-serif;padding:16px;max-width:640px;margin-inline:auto}
+  h1{font-size:20px;margin:0}
+  header{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:8px}
+  button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:8px;padding:8px 12px;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px}
+  .card.best{border-color:var(--good);box-shadow:0 0 0 1px var(--good)}
+  .row{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
+  .big{font-size:26px;font-weight:700}
+  .muted{color:var(--muted);font-size:14px}
+  .tag{display:inline-block;font-size:12px;padding:1px 8px;border-radius:99px;border:1px solid var(--line);margin-left:6px}
+  .tag.live{color:var(--good);border-color:var(--good)}
+  .tag.est{color:var(--warn);border-color:var(--warn)}
+  .tag.bad{color:var(--bad);border-color:var(--bad)}
+  .alt{border-top:1px dashed var(--line);margin-top:10px;padding-top:8px}
+  ol{margin:8px 0 0;padding-left:20px;font-size:14px}
+  label{display:block;font-size:13px;color:var(--muted);margin-top:8px}
+  input{width:100%;font:inherit;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text)}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .hint{font-size:12px;color:var(--muted);min-height:16px}
+  .err{color:var(--bad)}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <h1>Bus Rank</h1>
+  <div>
+    <button id="refresh">Refresh</button>
+    <button id="toggle">Routes</button>
+  </div>
+</header>
+
+<div id="status" class="muted"></div>
+<div id="results"></div>
+
+<section id="setup" hidden>
+  <div id="combos"></div>
+  <button id="add">+ Add combination</button>
+  <button id="save" class="primary">Save &amp; rank</button>
+  <p class="muted">Stop codes are the 5-digit numbers on the bus stop sign. Leave the destination stop empty if you don't want live ride time for leg 2.</p>
+</section>
+
+<div id="mapModal" hidden>
+  <div id="mapBox">
+    <div class="row"><strong id="mapTitle">Pick a stop</strong>
+      <span><button id="mapLocate">Locate me</button> <button id="mapClose">Close</button></span></div>
+    <div id="mapInfo"></div>
+    <div id="map"></div>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const API ='https://arrivelah2.busrouter.sg/?id=';
+const STOPS_URL = 'https://data.busrouter.sg/v1/stops.json';
+const KEY = 'busrank.v1', LEARN = 'busrank.learn.v2';
+const DEFAULT_RIDE = 15;       // minutes, used until a ride has been observed
+const MATCH_EPS = 0.0005;      // degrees; same live bus appears at identical GPS
+
+let stops = {};
+let combos = load(KEY, [blank()]);
+let learn = load(LEARN, {});
+
+function load(k, d){ try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } }
+function store(k, v){ try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+function blank(){ return {name:'', board:'', svc1:'', transfer:'', svc2:'', dest:'', walkHome:5, walkTransfer:2, ride1:'', ride2:''}; }
+const $ = s => document.querySelector(s);
+const stopName = c => stops[c] ? `${stops[c][2]} (${c})` : c;
+
+async function loadStops(){
+  try { stops = await (await fetch(STOPS_URL)).json(); } catch { stops = {}; }
+}
+let servicesData = null;
+const SERVICES_URL = 'https://data.busrouter.sg/v1/services.json';
+async function loadServices(){
+  if (!servicesData){ try { servicesData = await (await fetch(SERVICES_URL)).json(); } catch { servicesData = {}; } }
+}
+
+// Fallback ride estimate from the route itself: sum the distance between consecutive stops
+// from `from` to `to` on `svc`, then convert at a typical city-bus speed.
+// Calibrated on one known trip (97: Blk 307B -> Opp Telok Blangah Stn, 14.4 km of stops, ~45 min).
+const ROAD_FACTOR = 1.1, BUS_KMH = 21;
+function haversineKm(a, b){
+  const r = x => x*Math.PI/180, dl = r(b[1]-a[1]), dn = r(b[0]-a[0]);
+  const h = Math.sin(dl/2)**2 + Math.cos(r(a[1]))*Math.cos(r(b[1]))*Math.sin(dn/2)**2;
+  return 2*6371*Math.asin(Math.sqrt(h));
+}
+function routeMinutes(svc, from, to){
+  const sv = servicesData && servicesData[String(svc).trim().toUpperCase()];
+  if (!sv || !from || !to) return null;
+  let best = null;
+  for (const pat of sv.routes){
+    const i = pat.indexOf(from), j = i >= 0 ? pat.indexOf(to, i + 1) : -1;
+    if (i < 0 || j < 0) continue;
+    let km = 0;
+    for (let k = i; k < j; k++){ if (!stops[pat[k]] || !stops[pat[k+1]]) return null; km += haversineKm(stops[pat[k]], stops[pat[k+1]]); }
+    const min = km * ROAD_FACTOR / BUS_KMH * 60;
+    if (best === null || min < best) best = min;
+  }
+  return best;
+}
+// Best available ride time when no live bus can be matched: learned > your typed value > route estimate > flat guess.
+function fallbackRide(id, leg, t, typed, svc, from, to){
+  const l = learned(id, leg, t);
+  if (l != null) return {m: l, src: 'learned'};
+  if (typed !== '' && typed != null && Number(typed) > 0) return {m: Number(typed), src: 'typed'};
+  const r = routeMinutes(svc, from, to);
+  if (r != null) return {m: r, src: 'route'};
+  return {m: DEFAULT_RIDE, src: 'default'};
+}
+
+const cache = new Map();
+async function arrivals(code){
+  if (!cache.has(code)) cache.set(code, fetch(API + code).then(r => r.json()));
+  const j = await cache.get(code);
+  if (!j.services) throw new Error(`Stop ${code}: ${j.error || 'no data'}`);
+  return j.services;
+}
+
+// Buses of one service at a stop, deduped, soonest first.
+function buses(services, no){
+  const sv = services.find(s => norm(s.no) === norm(no));
+  if (!sv) return [];
+  const seen = new Set(), out = [];
+  for (const k of ['next','subsequent','next2','next3']){
+    const b = sv[k];
+    if (!b || !b.time) continue;
+    const id = b.time + '|' + b.lat + '|' + b.lng;
+    if (seen.has(id)) continue; seen.add(id);
+    out.push({t: new Date(b.time).getTime(), lat:b.lat, lng:b.lng, live: b.monitored === 1 && !(b.lat === 0 && b.lng === 0)});
+  }
+  return out.sort((a,b) => a.t - b.t);
+}
+const norm = s => String(s).trim().toUpperCase();
+const hasService = (services, no) => services.some(s => norm(s.no) === norm(no));
+const sameBus =(a,b) => a.live && b.live && Math.abs(a.lat-b.lat) < MATCH_EPS && Math.abs(a.lng-b.lng) < MATCH_EPS;
+
+function median(a){ if(!a.length) return null; const s=[...a].sort((x,y)=>x-y); return s[Math.floor(s.length/2)]; }
+const hourSG = t => Number(new Date(t).toLocaleString('en-GB', {hour:'2-digit', hour12:false, timeZone:'Asia/Singapore'})) % 24;
+const hourGap = (a, b) => Math.min(Math.abs(a-b), 24 - Math.abs(a-b));
+// Samples are {m: minutes, h: hour of day (SGT), at: when recorded}.
+// Prefer rides observed within 1 hour of the same time of day; else any.
+function learned(id, leg, t){
+  const all = learn[id + leg] || [], h = hourSG(t);
+  const near = all.filter(s => hourGap(s.h, h) <= 1);
+  return median((near.length >= 2 ? near : all).map(s => s.m));
+}
+// At most one sample per 20 min per leg, so refreshes of the same trip count once.
+function record(id, leg, mins, t){
+  if (mins <= 0 || mins > 120) return;
+  const k = id + leg, a = learn[k] || [], last = a[a.length - 1];
+  if (last && Date.now() - last.at < 20*60000) return;
+  a.push({m: Math.round(mins*10)/10, h: hourSG(t), at: Date.now()});
+  learn[k] = a.slice(-30); store(LEARN, learn);
+}
+const comboId = c => [c.board,c.svc1,c.transfer,c.svc2,c.dest].join('-');
+
+// The API lists only the next 3 buses at a stop. When you'd reach the transfer after the last
+// listed one, project further buses at the typical gap between the listed ones (an estimate).
+function projectBus(list, ready){
+  if (list.length < 2) return null;
+  const gaps = list.slice(1).map((b, i) => b.t - list[i].t).filter(g => g > 0);
+  const gap = median(gaps);
+  if (!gap) return null;
+  let t = list[list.length - 1].t, n = 0;
+  while (t < ready && n++ < 40) t += gap;
+  return t >= ready ? {t, lat:0, lng:0, live:false, projected:true} : null;
+}
+
+// Returns up to 2 options (first catchable bus 1, then the next one).
+async function evaluate(c){
+  const id = comboId(c), now = Date.now(), min = 60000;
+  const [bAt, tAt, dAt] = await Promise.all([
+    arrivals(c.board), arrivals(c.transfer), c.dest ? arrivals(c.dest) : Promise.resolve(null)
+  ]);
+  const missing = (svc, at, code) => { if (!hasService(at, svc)) throw new Error(`Bus ${svc} isn't listed at ${stopName(code)} (wrong number, or not running now).`); };
+  missing(c.svc1, bAt, c.board); missing(c.svc2, tAt, c.transfer);
+  const b1 = buses(bAt, c.svc1), t1 = buses(tAt, c.svc1), t2 = buses(tAt, c.svc2);
+  const d2 = dAt ? buses(dAt, c.svc2) : [];
+  const catchable = b1.filter(b => b.t - now >= c.walkHome * min);
+  const options = [];
+  for (const bus of catchable.slice(0, 2)){
+    let ride1, src1;
+    const m = t1.find(x => sameBus(bus, x) && x.t > bus.t);
+    if (m){ ride1 = (m.t - bus.t)/min; src1 = 'live'; record(id, 'r1', ride1, bus.t); }
+    else ({m: ride1, src: src1} = fallbackRide(id, 'r1', bus.t, c.ride1, c.svc1, c.board, c.transfer));
+    const live1 = src1 === 'live';
+    const atTransfer = bus.t + ride1*min;
+    const ready = atTransfer + c.walkTransfer*min;
+    const bus2 = t2.find(x => x.t >= ready) || projectBus(t2, ready);
+    const missed = t2.filter(x => x.t < ready && x.t >= atTransfer - 5*min); // buses that leave before you can board
+    if (!bus2){ options.push({bus, ride1, live1, atTransfer, noBus2:true, missed}); continue; }
+    let ride2, src2;
+    const d = d2.find(x => sameBus(bus2, x) && x.t > bus2.t);
+    if (d){ ride2 = (d.t - bus2.t)/min; src2 = 'live'; record(id, 'r2', ride2, bus2.t); }
+    else ({m: ride2, src: src2} = fallbackRide(id, 'r2', bus2.t, c.ride2, c.svc2, c.transfer, c.dest));
+    const live2 = src2 === 'live';
+    options.push({bus, bus2, ride1, ride2, live1, live2, src1, src2, atTransfer, arrive: bus2.t + ride2*min,
+                  leave: bus.t - c.walkHome*min, wait2: (bus2.t - ready)/min, missed});
+  }
+  return options;
+}
+
+const fmt = t => new Date(t).toLocaleTimeString('en-SG', {hour:'2-digit', minute:'2-digit', hour12:false, timeZone:'Asia/Singapore'});
+const mins = (t, now) => Math.round((t - now)/60000);
+const SRC_LABEL = {live:'live', learned:'learned', typed:'your estimate', route:'route estimate', default:'rough guess'};
+const tag = src => `<span class="tag ${src === 'live' ? 'live' : 'est'}">${SRC_LABEL[src] || src}</span>`;
+
+function render(items){
+  const now = Date.now(), el = $('#results');
+  const ok = items.filter(i => i.options && i.options[0] && !i.options[0].noBus2)
+                  .sort((a,b) => a.options[0].arrive - b.options[0].arrive);
+  const bad = items.filter(i => !ok.includes(i));
+  el.innerHTML = '';
+  ok.forEach((it, idx) => {
+    const o = it.options[0], c = it.combo;
+    const sure = o.live1 && o.live2 && !o.bus2.projected;
+    const second = it.options[1] && !it.options[1].noBus2 ? it.options[1] : null;
+    const gap = ok[1] && idx === 0 ? Math.round((ok[1].options[0].arrive - o.arrive)/60000) : null;
+    const div = document.createElement('div');
+    div.className = 'card' + (idx === 0 ? ' best' : '');
+    div.innerHTML = `
+      <div class="row"><strong>${esc(c.name || c.svc1 + ' → ' + c.svc2)}</strong>
+        <span class="muted">${idx === 0 ? 'fastest' + (gap != null && gap > 0 ? ` by ${gap} min` : '') : `+${Math.round((o.arrive - ok[0].options[0].arrive)/60000)} min`}</span></div>
+      <div class="row"><span class="big">Leave ${fmt(o.leave)}</span><span class="muted">in ${Math.max(0, mins(o.leave, now))} min</span></div>
+      <div>Arrive ~${fmt(o.arrive)} ${sure ? tag('live') : '<span class="tag est">estimated</span>'}</div>
+      <ol>
+        <li>Bus ${esc(c.svc1)} at ${esc(stopName(c.board))} — ${fmt(o.bus.t)}</li>
+        <li>Ride ~${Math.round(o.ride1)} min ${tag(o.src1)} → ${esc(stopName(c.transfer))} ~${fmt(o.atTransfer)}</li>
+        <li>Bus ${esc(c.svc2)} — ${fmt(o.bus2.t)}${o.bus2.projected ? ' <span class="tag est">projected</span>' : ''} (wait ${Math.max(0, Math.round(o.wait2))} min)</li>
+        <li>Ride ~${Math.round(o.ride2)} min ${tag(o.src2)}${o.src2 === 'default' ? ' <span class="muted">— add a destination stop or typical ride time</span>' : ''}</li>
+      </ol>
+      ${o.missed.length ? `<div class="muted err">Heads up: a bus ${esc(c.svc2)} at ${o.missed.map(m=>fmt(m.t)).join(', ')} leaves before you'd reach the transfer.</div>` : ''}
+      ${second ? `<div class="alt muted">Leave ${fmt(second.leave)} instead (bus ${esc(c.svc1)} ${fmt(second.bus.t)}) → arrive ~${fmt(second.arrive)}</div>` : ''}`;
+    el.appendChild(div);
+  });
+  bad.forEach(it => {
+    const c = it.combo, div = document.createElement('div');
+    div.className = 'card';
+    let msg = it.error ? esc(it.error)
+      : !it.options.length ? `No bus ${esc(c.svc1)} you can catch (walk ${c.walkHome} min).`
+      : `No bus ${esc(c.svc2)} at ${esc(stopName(c.transfer))} after you'd arrive.`;
+    div.innerHTML = `<strong>${esc(c.name || c.svc1 + ' → ' + c.svc2)}</strong> <span class="tag bad">no result</span><div class="muted">${msg}</div>`;
+    el.appendChild(div);
+  });
+  if (!items.length) el.innerHTML = '<p class="muted">No routes yet. Tap Routes to add one.</p>';
+}
+function esc(s){ return String(s).replace(/[&<>"]/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[ch])); }
+
+let runId = 0;
+async function run(){
+  const mine = ++runId;
+  cache.clear();
+  const valid = combos.filter(c => c.board && c.svc1 && c.transfer && c.svc2);
+  $('#status').textContent = 'Loading…';
+  const items = await Promise.all(valid.map(async combo => {
+    try { return {combo, options: await evaluate(combo)}; }
+    catch (e) { return {combo, error: e.message}; }
+  }));
+  if (mine !== runId) return; // a newer refresh has started; drop this stale result
+  render(items);
+  $('#status').textContent = 'Updated ' + fmt(Date.now());
+}
+
+// ---- map picker ----
+let map = null, layer = null, mapCtx = null;
+const SG_CENTER = [1.3521, 103.8198], MAX_DRAW = 700, MIN_ZOOM_ALL = 15;
+
+// Stop codes a service calls at (all its route patterns), or null if unknown.
+function serviceStops(no){
+  const sv = servicesData && servicesData[norm(no)];
+  return sv ? new Set(sv.routes.flat()) : null;
+}
+// Which services must a stop in this field be served by?
+function allowedFor(c, key){
+  const need = key === 'board' ? [c.svc1] : key === 'dest' ? [c.svc2] : [c.svc1, c.svc2];
+  let allowed = null, label = [];
+  for (const no of need.filter(Boolean)){
+    const s = serviceStops(no);
+    if (!s) continue;
+    label.push(no);
+    allowed = allowed ? new Set([...allowed].filter(x => s.has(x))) : s;
+  }
+  return {allowed: allowed && allowed.size ? allowed : null, label, empty: allowed && !allowed.size};
+}
+
+function drawStops(){
+  layer.clearLayers();
+  const {allowed} = mapCtx.filter;
+  const info = $('#mapInfo');
+  let list;
+  if (allowed){
+    list = [...allowed].filter(code => stops[code]);
+    info.textContent = `Showing ${list.length} stops served by bus ${mapCtx.filter.label.join(' + ')}. Tap one to select.`;
+  } else if (map.getZoom() >= MIN_ZOOM_ALL){
+    const b = map.getBounds();
+    list = Object.keys(stops).filter(code => { const s = stops[code]; return b.contains([s[1], s[0]]); }).slice(0, MAX_DRAW);
+    info.textContent = mapCtx.filter.empty ? 'No stop is served by both buses — showing all stops. Check your service numbers.' : 'Tap a stop to select it.';
+  } else {
+    info.textContent = 'Zoom in to see bus stops (or fill in the bus numbers first to see only the relevant stops).';
+    return;
+  }
+  for (const code of list){
+    const s = stops[code];
+    const m = L.circleMarker([s[1], s[0]], {radius:7, weight:2, color:'#0b6bcb', fillColor: code === mapCtx.current ? '#12805c' : '#ffffff', fillOpacity:1, renderer: layer.canvas});
+    m.on('click', () => {
+      const el = document.createElement('div'); el.className = 'pop';
+      const nm = document.createElement('b'); nm.textContent = s[2];
+      const rd = document.createElement('span'); rd.textContent = s[3] + ' · ' + code;
+      const bt = document.createElement('button'); bt.className = 'primary'; bt.textContent = 'Select this stop';
+      bt.onclick = () => { mapCtx.onPick(code); closeMap(); };
+      el.append(nm, rd, document.createElement('br'), bt);
+      L.popup().setLatLng([s[1], s[0]]).setContent(el).openOn(map);
+    });
+    m.addTo(layer);
+  }
+}
+
+async function openMap(c, key, title, onPick){
+  if (typeof L === 'undefined'){ alert('The map library could not load (offline?). Type the stop code instead.'); return; }
+  await loadServices();
+  if (!Object.keys(stops).length){ alert('Stop data could not load. Type the stop code instead.'); return; }
+  mapCtx = {filter: allowedFor(c, key), current: c[key], onPick};
+  $('#mapTitle').textContent = title;
+  $('#mapModal').hidden = false;
+  if (!map){
+    map = L.map('map', {zoomControl:true}).setView(SG_CENTER, 12);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19, attribution:'&copy; OpenStreetMap contributors'}).addTo(map);
+    layer = L.layerGroup().addTo(map); layer.canvas = L.canvas({padding:0.5});
+    map.on('moveend', () => { if (!$('#mapModal').hidden) drawStops(); });
+  }
+  map.invalidateSize();
+  const cur = stops[c[key]];
+  if (cur) map.setView([cur[1], cur[0]], 16);
+  else if (mapCtx.filter.allowed){
+    const pts = [...mapCtx.filter.allowed].filter(k => stops[k]).map(k => [stops[k][1], stops[k][0]]);
+    if (pts.length) map.fitBounds(pts, {padding:[20,20]});
+  } else map.setView(SG_CENTER, 12);
+  drawStops();
+}
+function closeMap(){ $('#mapModal').hidden = true; }
+$('#mapClose').onclick = closeMap;
+$('#mapModal').addEventListener('click', e => { if (e.target.id === 'mapModal') closeMap(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeMap(); });
+$('#mapLocate').onclick = () => {
+  if (!navigator.geolocation) return;
+  navigator.geolocation.getCurrentPosition(p => map.setView([p.coords.latitude, p.coords.longitude], 16), () => { $('#mapInfo').textContent = 'Could not get your location.'; });
+};
+
+// ---- setup UI ----
+function drawSetup(){
+  const box = $('#combos'); box.innerHTML = '';
+  combos.forEach((c, i) => {
+    const d = document.createElement('div'); d.className = 'card';
+    d.innerHTML = `
+      <label>Name<input data-k="name" value="${esc(c.name)}" placeholder="e.g. Home → Office via MRT feeder"></label>
+      <div class="grid">
+        <label>Boarding stop code<input data-k="board" inputmode="numeric" value="${esc(c.board)}"><span class="hint" data-h="board"></span><button type="button" class="mapbtn" data-map="board">Pick on map</button></label>
+        <label>Bus 1 service<input data-k="svc1" value="${esc(c.svc1)}"></label>
+        <label>Transfer stop code<input data-k="transfer" inputmode="numeric" value="${esc(c.transfer)}"><span class="hint" data-h="transfer"></span><button type="button" class="mapbtn" data-map="transfer">Pick on map</button></label>
+        <label>Bus 2 service<input data-k="svc2" value="${esc(c.svc2)}"></label>
+        <label>Destination stop (optional)<input data-k="dest" inputmode="numeric" value="${esc(c.dest)}"><span class="hint" data-h="dest"></span><button type="button" class="mapbtn" data-map="dest">Pick on map</button></label>
+        <span></span>
+        <label>Walk home → stop (min)<input data-k="walkHome" type="number" min="0" value="${c.walkHome}"></label>
+        <label>Walk at transfer (min)<input data-k="walkTransfer" type="number" min="0" value="${c.walkTransfer}"></label>
+        <label>Typical ride 1 (min, optional)<input data-k="ride1" type="number" min="1" value="${c.ride1 ?? ''}"></label>
+        <label>Typical ride 2 (min, optional)<input data-k="ride2" type="number" min="1" value="${c.ride2 ?? ''}"></label>
+      </div>
+      <button data-del="${i}">Remove</button>`;
+    d.querySelectorAll('input').forEach(inp => inp.addEventListener('input', () => {
+      const k = inp.dataset.k;
+      c[k] = inp.type === 'number' ? (inp.value === '' ? '' : Number(inp.value)) : inp.value.trim();
+      if (k === 'svc1' || k === 'svc2') c[k] = c[k].toUpperCase();
+      const h = d.querySelector(`[data-h="${k}"]`);
+      if (h) h.textContent = !c[k] ? '' : !Object.keys(stops).length ? 'Stop names unavailable'
+        : stops[c[k]] ? stops[c[k]][2] + ' · ' + stops[c[k]][3] : 'Unknown code';
+    }));
+    d.querySelectorAll('[data-h]').forEach(h => { const v = c[h.dataset.h]; if (v && stops[v]) h.textContent = stops[v][2] + ' · ' + stops[v][3]; });
+    const titles = {board:'Pick your boarding stop', transfer:'Pick the transfer stop', dest:'Pick the destination stop'};
+    d.querySelectorAll('[data-map]').forEach(btn => btn.onclick = () => {
+      const k = btn.dataset.map, inp = d.querySelector(`input[data-k="${k}"]`);
+      openMap(c, k, titles[k], code => { inp.value = code; inp.dispatchEvent(new Event('input')); });
+    });
+    d.querySelector('[data-del]').onclick = () => { combos.splice(i,1); drawSetup(); };
+    box.appendChild(d);
+  });
+}
+$('#toggle').onclick = () => { const s = $('#setup'); s.hidden = !s.hidden; $('#results').hidden = !s.hidden; if (!s.hidden) drawSetup(); };
+$('#add').onclick = () => { combos.push(blank()); drawSetup(); };
+$('#save').onclick = () => { store(KEY, combos); $('#setup').hidden = true; $('#results').hidden = false; run(); };
+$('#refresh').onclick = run;
+
+(async () => {
+  await Promise.all([loadStops(), loadServices()]);
+  if (combos.every(c => !c.board)) { $('#toggle').click(); } else run();
+  setInterval(() => { if (!document.hidden && $('#setup').hidden) run(); }, 30000);
+})();
+</script>
+</body>
+</html>
